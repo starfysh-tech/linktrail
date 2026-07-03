@@ -24,7 +24,7 @@ import {
 } from "./capture";
 import { extractMarkdown, markdownDocument, markdownFilename, packMarkdownGz } from "./extract";
 import { readEnrichedHtml } from "./page-reader";
-import { enqueueCapture, flushQueue } from "./queue";
+import { enqueueCapture } from "./queue";
 import type { SaveResponse, StatusResponse } from "../../lib/contract";
 
 // Cached element lookups. Nullable: the popup must not crash if markup drifts.
@@ -100,14 +100,15 @@ async function init(): Promise<void> {
   void flushOnOpen();
 }
 
-/** Best-effort flush of the retry queue when the popup opens; never throws. */
+/** Best-effort flush of the retry queue when the popup opens; never throws.
+ *  Routed through the service worker so only one JS context ever flushes —
+ *  queue.ts's re-entrancy guard is module state, invisible across MV3
+ *  contexts. The worker owns the config check and stays silent, as before. */
 async function flushOnOpen(): Promise<void> {
-  const { backendUrl, writeToken } = await chrome.storage.sync.get(["backendUrl", "writeToken"]);
-  if (!backendUrl || !writeToken) return;
   try {
-    await flushQueue(backendUrl, writeToken);
+    await chrome.runtime.sendMessage({ type: "flush-queue" });
   } catch {
-    // Offline / unreachable — leave the queue intact for the next trigger.
+    // Worker unreachable / offline — leave the queue intact for the next trigger.
   }
 }
 

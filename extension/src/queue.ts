@@ -30,41 +30,53 @@ export async function enqueueCapture(input: { url: string; title?: string; markd
   await chrome.storage.local.set({ [STORAGE_KEY]: enqueueItem(queue, item) });
 }
 
+/** Re-entrancy guard: a flush already in progress means callers can skip.
+ *  Module state is per-JS-context, so this only works because the service
+ *  worker is the single flushing context — popup.ts routes its flush through
+ *  sw.ts via a "flush-queue" message instead of calling flushQueue directly.
+ *  Set synchronously before any await so the check-and-set can't interleave. */
+let flushing = false;
+
 /**
  * Attempt to save every parked capture. Items that save (200) or are permanently
  * invalid (400) are removed; transient/fixable failures stay. Returns the count
  * that actually reached the trail (200) so the caller can reassure the user.
  */
 export async function flushQueue(backendUrl: string, writeToken: string): Promise<number> {
-  const queue = await readQueue();
-  if (queue.length === 0) return 0;
+  if (flushing) return 0;
+  flushing = true;
+  try {
+    const queue = await readQueue();
+    if (queue.length === 0) return 0;
+    const remaining: QueuedCapture[] = [];
+    let synced = 0;
 
-  const remaining: QueuedCapture[] = [];
-  let synced = 0;
+    for (const item of queue) {
+      let status = 0; // network/thrown errors → 0 (kept, like a temporary failure).
+      try {
+        const res = await fetch(`${backendUrl}/api/save`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${writeToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(buildPayload({ url: item.url, title: item.title, markdownGz: item.markdownGz })),
+        });
+        status = res.status;
+      } catch {
+        status = 0;
+      }
 
-  for (const item of queue) {
-    let status = 0; // network/thrown errors → 0 (kept, like a temporary failure).
-    try {
-      const res = await fetch(`${backendUrl}/api/save`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${writeToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(buildPayload({ url: item.url, title: item.title, markdownGz: item.markdownGz })),
-      });
-      status = res.status;
-    } catch {
-      status = 0;
+      if (flushDisposition(status) === "keep") {
+        remaining.push(item);
+      } else if (status === 200) {
+        synced++; // saved or duplicate — it's in the trail now.
+      }
     }
 
-    if (flushDisposition(status) === "keep") {
-      remaining.push(item);
-    } else if (status === 200) {
-      synced++; // saved or duplicate — it's in the trail now.
-    }
+    await chrome.storage.local.set({ [STORAGE_KEY]: remaining });
+    return synced;
+  } finally {
+    flushing = false;
   }
-
-  await chrome.storage.local.set({ [STORAGE_KEY]: remaining });
-  return synced;
 }
