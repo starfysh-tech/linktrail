@@ -110,14 +110,17 @@ async function backgroundFlush(): Promise<void> {
 // through here makes this worker the single flushing context, so the guard
 // actually serializes all flushes. Silent (no badge/notification), matching
 // the popup's opportunistic-drain semantics.
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message) => {
   if (message?.type !== "flush-queue") return;
+  // Fire-and-forget: the popup never reads a response, so don't return true /
+  // call sendResponse — keeping the channel open for a reply nobody awaits
+  // just risks Chrome logging "message port closed before a response was
+  // received" if the popup closes before the flush's fetches finish.
   void (async () => {
     const { backendUrl, writeToken } = await chrome.storage.sync.get(["backendUrl", "writeToken"]);
-    if (!backendUrl || !writeToken) return 0;
-    return flushQueue(backendUrl, writeToken);
-  })().then(sendResponse, () => sendResponse(0));
-  return true; // keep the message channel open for the async response
+    if (!backendUrl || !writeToken) return;
+    await flushQueue(backendUrl, writeToken);
+  })();
 });
 
 // Retry triggers: a periodic alarm, browser startup, and install (also (re)arms
