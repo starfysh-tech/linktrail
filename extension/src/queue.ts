@@ -48,7 +48,13 @@ export async function flushQueue(backendUrl: string, writeToken: string): Promis
   try {
     const queue = await readQueue();
     if (queue.length === 0) return 0;
-    const remaining: QueuedCapture[] = [];
+    // Track processed URLs rather than accumulating a "remaining" list: an
+    // enqueueCapture racing this flush (a new capture failing while a fetch
+    // below is in flight) does its own read-modify-write of storage, and
+    // writing back a `remaining` snapshot taken at the top would clobber
+    // that concurrent write. Re-reading the queue at the end and filtering
+    // only what THIS flush actually resolved keeps a concurrent enqueue intact.
+    const processedUrls = new Set<string>();
     let synced = 0;
 
     for (const item of queue) {
@@ -67,13 +73,16 @@ export async function flushQueue(backendUrl: string, writeToken: string): Promis
         status = 0;
       }
 
-      if (flushDisposition(status) === "keep") {
-        remaining.push(item);
-      } else if (status === 200) {
-        synced++; // saved or duplicate — it's in the trail now.
+      if (flushDisposition(status) !== "keep") {
+        processedUrls.add(item.url);
+        if (status === 200) {
+          synced++; // saved or duplicate — it's in the trail now.
+        }
       }
     }
 
+    const currentQueue = await readQueue();
+    const remaining = currentQueue.filter((item) => !processedUrls.has(item.url));
     await chrome.storage.local.set({ [STORAGE_KEY]: remaining });
     return synced;
   } finally {
