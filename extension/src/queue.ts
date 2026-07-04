@@ -30,41 +30,62 @@ export async function enqueueCapture(input: { url: string; title?: string; markd
   await chrome.storage.local.set({ [STORAGE_KEY]: enqueueItem(queue, item) });
 }
 
+/** Re-entrancy guard: a flush already in progress means callers can skip.
+ *  Module state is per-JS-context, so this only works because the service
+ *  worker is the single flushing context — popup.ts routes its flush through
+ *  sw.ts via a "flush-queue" message instead of calling flushQueue directly.
+ *  Set synchronously before any await so the check-and-set can't interleave. */
+let flushing = false;
+
 /**
  * Attempt to save every parked capture. Items that save (200) or are permanently
  * invalid (400) are removed; transient/fixable failures stay. Returns the count
  * that actually reached the trail (200) so the caller can reassure the user.
  */
 export async function flushQueue(backendUrl: string, writeToken: string): Promise<number> {
-  const queue = await readQueue();
-  if (queue.length === 0) return 0;
+  if (flushing) return 0;
+  flushing = true;
+  try {
+    const queue = await readQueue();
+    if (queue.length === 0) return 0;
+    // Track processed URLs rather than accumulating a "remaining" list: an
+    // enqueueCapture racing this flush (a new capture failing while a fetch
+    // below is in flight) does its own read-modify-write of storage, and
+    // writing back a `remaining` snapshot taken at the top would clobber
+    // that concurrent write. Re-reading the queue at the end and filtering
+    // only what THIS flush actually resolved keeps a concurrent enqueue intact.
+    const processedUrls = new Set<string>();
+    let synced = 0;
 
-  const remaining: QueuedCapture[] = [];
-  let synced = 0;
+    for (const item of queue) {
+      let status = 0; // network/thrown errors → 0 (kept, like a temporary failure).
+      try {
+        const res = await fetch(`${backendUrl}/api/save`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${writeToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(buildPayload({ url: item.url, title: item.title, markdownGz: item.markdownGz })),
+        });
+        status = res.status;
+      } catch {
+        status = 0;
+      }
 
-  for (const item of queue) {
-    let status = 0; // network/thrown errors → 0 (kept, like a temporary failure).
-    try {
-      const res = await fetch(`${backendUrl}/api/save`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${writeToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(buildPayload({ url: item.url, title: item.title, markdownGz: item.markdownGz })),
-      });
-      status = res.status;
-    } catch {
-      status = 0;
+      if (flushDisposition(status) !== "keep") {
+        processedUrls.add(item.url);
+        if (status === 200) {
+          synced++; // saved or duplicate — it's in the trail now.
+        }
+      }
     }
 
-    if (flushDisposition(status) === "keep") {
-      remaining.push(item);
-    } else if (status === 200) {
-      synced++; // saved or duplicate — it's in the trail now.
-    }
+    const currentQueue = await readQueue();
+    const remaining = currentQueue.filter((item) => !processedUrls.has(item.url));
+    await chrome.storage.local.set({ [STORAGE_KEY]: remaining });
+    return synced;
+  } finally {
+    flushing = false;
   }
-
-  await chrome.storage.local.set({ [STORAGE_KEY]: remaining });
-  return synced;
 }

@@ -105,6 +105,24 @@ async function backgroundFlush(): Promise<void> {
   }
 }
 
+// The popup runs in its own JS context — queue.ts's re-entrancy guard is
+// module state, which MV3 contexts don't share. Routing every popup flush
+// through here makes this worker the single flushing context, so the guard
+// actually serializes all flushes. Silent (no badge/notification), matching
+// the popup's opportunistic-drain semantics.
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type !== "flush-queue") return;
+  // Fire-and-forget: the popup never reads a response, so don't return true /
+  // call sendResponse — keeping the channel open for a reply nobody awaits
+  // just risks Chrome logging "message port closed before a response was
+  // received" if the popup closes before the flush's fetches finish.
+  void (async () => {
+    const { backendUrl, writeToken } = await chrome.storage.sync.get(["backendUrl", "writeToken"]);
+    if (!backendUrl || !writeToken) return;
+    await flushQueue(backendUrl, writeToken);
+  })();
+});
+
 // Retry triggers: a periodic alarm, browser startup, and install (also (re)arms
 // the alarm). The opportunistic flush on each manual capture lives in the
 // command handler below.
